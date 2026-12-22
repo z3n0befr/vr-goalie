@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR Goalie</title>
+<style>
+  body { margin:0; overflow:hidden; background:#0b1420; font-family:sans-serif; }
+  #help { position:fixed; top:12px; left:12px; right:12px; color:#fff; text-align:center; pointer-events:none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="help">VR Goalie. Open this page on your Quest and press ENTER VR.</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- tweak these ----------
+const CANNON_DIST = 18;            // metres from you
+const SHOT_GAP = 1.6;              // seconds between shots
+let speed = 50;                    // km/h
+const MIN_SPEED = 30, MAX_SPEED = 150;
+const NET_W = 1.83, NET_H = 1.22;  // real hockey net size
+const GOAL_Z = 0.55;               // goal line, just behind you
+const PUCK_R = 0.05;               // a bit bigger than real, easier to see
+// ---------------------------------
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b1420);
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.05, 100);
+camera.position.set(0, 1.6, 0);
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1); sun.position.set(3, 8, 2); scene.add(sun);
+
+const mat = c => new THREE.MeshLambertMaterial({ color:c });
+function box(w, h, d, c, x, y, z, parent = scene) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(c));
+  m.position.set(x, y, z); parent.add(m); return m;
+}
+
+// ---------- rink ----------
+box(16, 0.1, 30, 0xe8f4ff, 0, -0.05, -10);                 // ice
+box(16, 0.01, 0.08, 0xcc2233, 0, 0.005, GOAL_Z);           // goal line
+box(16, 0.01, 0.3, 0x2255cc, 0, 0.005, -9);                // blue line
+const crease = new THREE.Mesh(new THREE.CircleGeometry(1.3, 40, 0, Math.PI), mat(0x9fd0ff));
+crease.rotation.x = -Math.PI/2; crease.position.set(0, 0.006, GOAL_Z); scene.add(crease);
+for (const x of [-8, 8]) box(0.2, 1.2, 30, 0xffffff, x, 0.6, -10);
+box(16, 1.2, 0.2, 0xffffff, 0, 0.6, -25);
+
+// ---------- net ----------
+const BACK = GOAL_Z + 0.9;
+for (const x of [-NET_W/2, NET_W/2]) box(0.06, NET_H, 0.06, 0xdd1122, x, NET_H/2, GOAL_Z);
+box(NET_W + 0.06, 0.06, 0.06, 0xdd1122, 0, NET_H, GOAL_Z);
+const pts = [], line = (a, b) => pts.push(new THREE.Vector3(...a), new THREE.Vector3(...b));
+for (let x = -NET_W/2; x <= NET_W/2 + 0.01; x += NET_W/14) {
+  line([x, 0, BACK], [x, NET_H, BACK]); line([x, NET_H, BACK], [x, NET_H, GOAL_Z]);
+}
+for (let y = 0; y <= NET_H + 0.01; y += NET_H/9) {
+  line([-NET_W/2, y, BACK], [NET_W/2, y, BACK]);
+  for (const x of [-NET_W/2, NET_W/2]) line([x, y, GOAL_Z], [x, y, BACK]);
+}
+scene.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts),
+  new THREE.LineBasicMaterial({ color:0x8899aa })));
+
+// ---------- cannon ----------
+const cannon = new THREE.Group(); cannon.position.set(0, 0.6, -CANNON_DIST); scene.add(cannon);
+const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, 1.1, 20), mat(0x333a44));
+barrel.rotation.x = Math.PI/2; cannon.add(barrel);
+box(0.7, 0.45, 0.7, 0xff8800, 0, -0.35, -0.2, cannon);
+const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.09), new THREE.MeshBasicMaterial({ color:0x333333 }));
+lamp.position.set(0, 0.35, 0); cannon.add(lamp);
+const MUZZLE = new THREE.Vector3(0, 0.6, -CANNON_DIST + 0.6);
+
+// ---------- scoreboard ----------
+const canvas = document.createElement('canvas'); canvas.width = 1024; canvas.height = 512;
+const ctx = canvas.getContext('2d');
+const boardTex = new THREE.CanvasTexture(canvas); boardTex.colorSpace = THREE.SRGBColorSpace;
+const board = new THREE.Mesh(new THREE.PlaneGeometry(8, 4), new THREE.MeshBasicMaterial({ map:boardTex }));
+board.position.set(0, 3.6, -CANNON_DIST - 2); scene.add(board);
+const state = { playing:false, saves:0, goals:0, streak:0, best:0, msg:'PULL TRIGGER TO START', timer:0 };
+try { state.best = Number(localStorage.getItem('goalieBest')) || 0; } catch {}
+function draw() {
+  ctx.fillStyle = '#101820'; ctx.fillRect(0, 0, 1024, 512);
+  ctx.textAlign = 'center'; ctx.fillStyle = '#ffd23f'; ctx.font = 'bold 70px sans-serif';
+  ctx.fillText(state.msg, 512, 90);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 90px sans-serif';
+  ctx.fillText(`SAVES ${state.saves}   GOALS ${state.goals}`, 512, 220);
+  ctx.font = '55px sans-serif';
+  ctx.fillText(`Streak ${state.streak}   Best ${state.best}   ${speed} km/h`, 512, 320);
+  ctx.fillStyle = '#9ab'; ctx.font = '40px sans-serif';
+  ctx.fillText('Right stick up/down: speed    Trigger: start/pause', 512, 420);
+  ctx.fillText('Squeeze grip: reset score', 512, 475);
+  boardTex.needsUpdate = true;
+}
+
+// ---------- sound and buzz ----------
+let audio;
+addEventListener('pointerdown', () => { audio ??= new AudioContext(); audio.resume(); });
+function beep(freq, len = 0.12, type = 'square') {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.001, t + len);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t + len);
+}
+const pads = {};  // 'left' / 'right' -> gamepad
+function buzz(hand, power, ms) { pads[hand]?.hapticActuators?.[0]?.pulse(power, ms); }
+
+// ---------- gear ----------
+function makeGlove() {           // catches
+  const g = new THREE.Group();
+  const pocket = new THREE.Mesh(new THREE.CircleGeometry(0.14, 24),
+    new THREE.MeshLambertMaterial({ color:0xf5f5f5, side:THREE.DoubleSide }));
+  g.add(pocket);
+  g.add(new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.035, 10, 32), mat(0x1144cc)));
+  box(0.14, 0.12, 0.06, 0x1144cc, 0, -0.2, 0.01, g);
+  return g;
+}
+function makeBlocker() {         // deflects
+  const g = new THREE.Group();
+  box(0.26, 0.40, 0.05, 0xf5f5f5, 0, 0.03, 0, g);
+  box(0.26, 0.07, 0.055, 0x1144cc, 0, 0.1, 0, g);
+  box(0.16, 0.12, 0.08, 0x1144cc, 0, -0.08, 0.05, g);
+  return g;
+}
+const hands = { left:null, right:null };
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i); scene.add(c);
+  c.addEventListener('connected', e => {
+    const h = e.data.handedness; if (h !== 'left' && h !== 'right') return;
+    c.userData.hand = h; c.clear();
+    c.add(h === 'right' ? makeGlove() : makeBlocker());   // glove right, blocker left
+    hands[h] = c; pads[h] = e.data.gamepad;
+  });
+  c.addEventListener('disconnected', () => {
+    const h = c.userData.hand; c.clear(); if (h) { hands[h] = null; delete pads[h]; }
+  });
+  c.addEventListener('selectstart', () => {
+    state.playing = !state.playing; state.timer = 1.5;
+    state.msg = state.playing ? 'GET READY' : 'PAUSED'; draw();
+  });
+  c.addEventListener('squeezestart', () => {
+    state.saves = state.goals = state.streak = 0; state.msg = 'SCORE RESET'; draw();
+  });
+}
+
+// ---------- pucks ----------
+const pucks = [];
+const puckGeo = new THREE.CylinderGeometry(PUCK_R, PUCK_R, 0.035, 20);
+const G = 9.8;
+function shoot(tx, ty) {
+  tx ??= (Math.random() - 0.5) * (NET_W - 0.2);
+  ty ??= 0.1 + Math.random() * (NET_H - 0.2);
+  const mesh = new THREE.Mesh(puckGeo, mat(0x0a0a0a));
+  mesh.position.copy(MUZZLE); scene.add(mesh);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(PUCK_R, 0.008, 8, 20), new THREE.MeshBasicMaterial({ color:0xff8800 }));
+  ring.rotation.x = Math.PI/2; mesh.add(ring);
+  const t = (GOAL_Z - MUZZLE.z) / (speed / 3.6);
+  const v = new THREE.Vector3((tx - MUZZLE.x) / t, (ty - MUZZLE.y + 0.5*G*t*t) / t, speed / 3.6);
+  pucks.push({ mesh, v, touched:false, done:false, age:0 });
+  beep(110, 0.2, 'sawtooth');
+}
+function result(p, saved, text) {
+  if (p.done) return;
+  p.done = true; p.age = 0;
+  if (saved) {
+    state.saves++; state.streak++;
+    if (state.streak > state.best) {
+      state.best = state.streak;
+      try { localStorage.setItem('goalieBest', state.best); } catch {}
+    }
+    beep(660); setTimeout(() => beep(990), 90);
+  } else {
+    state.goals++; state.streak = 0; beep(180, 0.7, 'sawtooth');
+  }
+  state.msg = text; draw();
+}
+const local = new THREE.Vector3(), normal = new THREE.Vector3(), head = new THREE.Vector3(0, 1.6, 0);
+function bounce(p, n) {
+  const into = p.v.dot(n);
+  if (into < 0) p.v.addScaledVector(n, -2*into);
+  p.v.multiplyScalar(0.3); p.v.x += (Math.random() - 0.5) * 2;
+  p.touched = true; beep(300, 0.08);
+}
+function collide(p) {
+  const pos = p.mesh.position;
+  if (hands.right) {                                   // glove
+    local.copy(pos); hands.right.worldToLocal(local);
+    if (Math.hypot(local.x, local.y) < 0.18 && Math.abs(local.z) < 0.09) {
+      scene.remove(p.mesh); hands.right.add(p.mesh); p.mesh.position.set(0, 0, -0.04);
+      p.v.set(0, 0, 0); p.caught = true; buzz('right', 1, 120); result(p, true, 'GLOVE SAVE!');
+      return;
+    }
+  }
+  if (p.touched) return;
+  if (hands.left) {                                    // blocker
+    local.copy(pos); hands.left.worldToLocal(local);
+    if (Math.abs(local.x) < 0.16 && local.y > -0.2 && local.y < 0.26 && Math.abs(local.z) < 0.08) {
+      normal.set(0, 0, -1).applyQuaternion(hands.left.quaternion);
+      if (normal.z > 0) normal.negate();
+      bounce(p, normal); buzz('left', 1, 100); p.how = 'BLOCKER SAVE!'; return;
+    }
+  }
+  // body: head, then torso and pads down to the ice
+  const dx = pos.x - head.x, dz = pos.z - head.z;
+  const headHit = pos.distanceTo(head) < 0.17;
+  const bodyHit = pos.y < head.y - 0.18 && Math.hypot(dx, dz) < (pos.y > head.y - 0.75 ? 0.27 : 0.23);
+  if (headHit || bodyHit) {
+    normal.set(dx, 0, -Math.max(0.1, Math.abs(dz))).normalize();
+    bounce(p, normal); p.how = headHit ? 'MASK SAVE!' : 'BODY SAVE!';
+  }
+}
+function step(p, dt) {
+  const pos = p.mesh.position, oldZ = pos.z;
+  p.v.y -= G * dt; pos.addScaledVector(p.v, dt);
+  if (pos.y < 0.02) { pos.y = 0.02; p.v.y = Math.abs(p.v.y) * 0.3; p.v.x *= 0.98; p.v.z *= 0.98; }
+  if (!p.done) collide(p);
+  if (!p.done && oldZ < GOAL_Z && pos.z >= GOAL_Z) {
+    if (Math.abs(pos.x) < NET_W/2 && pos.y < NET_H) {
+      result(p, false, 'GOAL!'); p.v.multiplyScalar(0.05);
+    } else result(p, true, p.how ?? 'WIDE!');
+  }
+  if (p.done && pos.z > BACK - 0.05 && Math.abs(pos.x) < NET_W/2) { pos.z = BACK - 0.05; p.v.z = 0; p.v.x *= 0.5; }
+}
+function update(dt) {
+  if (state.playing) {
+    state.timer -= dt;
+    lamp.material.color.set(state.timer < 0.6 ? 0xff2222 : 0x333333);   // warning light
+    if (state.timer <= 0) { shoot(); state.timer = SHOT_GAP; }
+  }
+  for (let i = pucks.length - 1; i >= 0; i--) {
+    const p = pucks[i];
+    p.age += dt;
+    if (!p.caught) {
+      const n = Math.max(1, Math.ceil(p.v.length() * dt / 0.03));   // small steps so fast pucks can't skip through
+      for (let k = 0; k < n; k++) step(p, dt / n);
+      if (!p.done && p.touched && p.age > 2.5) result(p, true, p.how);
+    }
+    if (p.done && p.age > 1.2) { p.mesh.removeFromParent(); pucks.splice(i, 1); }
+  }
+}
+
+let stickReady = true;
+function readStick() {
+  const y = pads.right?.axes?.[3] ?? 0;
+  if (stickReady && Math.abs(y) > 0.7) {
+    speed = THREE.MathUtils.clamp(speed + (y < 0 ? 10 : -10), MIN_SPEED, MAX_SPEED);
+    stickReady = false; draw();
+  } else if (Math.abs(y) < 0.3) stickReady = true;
+}
+
+const clock = new THREE.Clock();
+draw();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (renderer.xr.isPresenting) camera.getWorldPosition(head);
+  else camera.lookAt(0, 1, -8);
+  scene.updateMatrixWorld();
+  readStick(); update(dt);
+  renderer.render(scene, camera);
+});
+window.game = { state, pucks, hands, head, scene, shoot, update, makeGlove, makeBlocker, THREE, setSpeed:v => speed = v };
+</script>
+</body>
+</html>
